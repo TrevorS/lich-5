@@ -1,0 +1,552 @@
+# Lich-5 Codebase Review
+
+## Overview
+
+**Lich 5** is an open-source scripting engine for Simutronics' text-based games (DragonRealms and Gemstone IV). It functions as a **proxy server** that bridges between the game servers and the player's front-end client, allowing players to extend functionality through Ruby scripts.
+
+| Property | Value |
+|----------|-------|
+| **Version** | 5.12.12 |
+| **Ruby Requirement** | 2.6+ (Recommended: 3.2) |
+| **GUI Framework** | GTK3 |
+| **Lines of Code** | ~80,000+ in lib/ directory |
+| **Supported Games** | Gemstone IV (GS), DragonRealms (DR) |
+| **License** | BSD |
+
+---
+
+## Directory Structure
+
+```
+lich-5/
+├── lich.rbw                 # Main entry point (~150 lines)
+├── Gemfile                  # Ruby dependencies
+├── lib/                     # Core application code (~80,000 lines)
+│   ├── constants.rb         # Directory paths, mappings
+│   ├── version.rb           # Version constants
+│   ├── lich.rb              # Main Lich module, database management
+│   ├── games.rb             # Game factory pattern, GameBase module
+│   ├── init.rb              # Ruby version checking, front-end detection
+│   ├── main.rb              # Main thread logic, login, reconnection
+│   ├── global_defs.rb       # Global scripting definitions
+│   ├── common/              # Shared functionality (28+ files)
+│   ├── gemstone/            # Gemstone IV specific (23 files)
+│   ├── dragonrealms/        # DragonRealms specific (2+ files)
+│   ├── attributes/          # Character attributes (6 files)
+│   └── util/                # Utility functions
+├── spec/                    # RSpec test suite (10 files)
+└── .github/                 # CI/CD workflows
+```
+
+---
+
+## Section 1: Networking & Proxy Layer
+
+### Architecture
+
+Lich operates as a **man-in-the-middle proxy** between the game client and server:
+
+```
+Game Client (Stormfront/Wizard)
+         ↓
+    127.0.0.1:random_port
+         ↓
+┌─────────────────────────────┐
+│      LICH PROXY SERVER      │
+│  ┌─────────┐  ┌──────────┐  │
+│  │ Client  │  │  Server  │  │
+│  │ Thread  │  │  Thread  │  │
+│  └────┬────┘  └────┬─────┘  │
+│       │            │        │
+│  ┌────┴────────────┴────┐   │
+│  │    Hook Pipeline     │   │
+│  │  (Upstream/Downstream)   │
+│  └──────────────────────┘   │
+└─────────────────────────────┘
+         ↓
+    Game Server
+(eaccess.play.net:7901)
+```
+
+### Key Files
+
+| File | Purpose |
+|------|---------|
+| `lib/main.rb` | Main proxy loop (~821 lines) |
+| `lib/games.rb` | Server connection & data processing |
+| `lib/common/class_exts/synchronizedsocket.rb` | Thread-safe socket wrapper |
+| `lib/common/upstreamhook.rb` | Client→Server interception |
+| `lib/common/downstreamhook.rb` | Server→Client interception |
+| `lib/common/eaccess.rb` | Authentication flow |
+
+### Connection Flow
+
+1. **Listener Setup**: Binds to `127.0.0.1` on random available port
+2. **Client Connection**: Game client connects to local proxy
+3. **Authentication**: EAccess module handles login via SSL to `eaccess.play.net:7910`
+4. **Server Connection**: Connects to actual game server with credentials
+5. **Dual Thread Loop**: Client thread reads client input; Server thread reads server output
+
+### SynchronizedSocket
+
+Thread-safe socket wrapper using `Mutex.synchronize` for atomic writes:
+
+```ruby
+class SynchronizedSocket
+  def puts(*args, &block)
+    @mutex.synchronize { @delegate.puts(*args, &block) }
+  end
+end
+```
+
+### Hook Mechanism
+
+Scripts can intercept and modify data in both directions:
+
+**UpstreamHook** (Client → Server):
+```ruby
+UpstreamHook.add('my_hook', proc { |cmd|
+  return nil if cmd =~ /blocked/  # Block command
+  cmd.gsub(/old/, 'new')          # Modify command
+})
+```
+
+**DownstreamHook** (Server → Client):
+```ruby
+DownstreamHook.add('my_hook', proc { |response|
+  response.gsub(/<secret>.*<\/secret>/, '')  # Filter response
+})
+```
+
+### Authentication (EAccess)
+
+1. SSL connection to `eaccess.play.net:7910`
+2. Request hash key (K command)
+3. XOR-encrypt password with hash key
+4. Send encrypted credentials (A command)
+5. Get game list (F/G/P commands)
+6. Get character list (C command)
+7. Login character (L command)
+8. Receive gamehost, gameport, and session key
+
+---
+
+## Section 2: XML Parsing & Game Data
+
+### Architecture
+
+Event-based XML parsing using REXML StreamListener:
+
+```
+Server XML Stream
+       ↓
+REXML::Document.parse_stream()
+       ↓
+XMLParser (StreamListener)
+├── tag_start(name, attrs)
+├── text(content)
+└── tag_end(name)
+       ↓
+XMLData State Object (60+ attributes)
+       ↓
+├→ GameObj Collections (NPCs, PCs, loot, inventory)
+├→ Room State (title, exits, description)
+├→ Player Stats (mana, health, stance)
+└→ Combat State (roundtime, targets, spells)
+```
+
+### Key Files
+
+| File | Purpose |
+|------|---------|
+| `lib/common/xmlparser.rb` | XML stream parsing (~959 lines) |
+| `lib/common/gameobj.rb` | Game object handling (~1,073 lines) |
+| `lib/gemstone/infomon.rb` | GS information monitor |
+| `lib/dragonrealms/drinfomon.rb` | DR information monitor |
+
+### XML Elements Handled
+
+| Element | Purpose |
+|---------|---------|
+| `<nav>` | Room navigation - clears objects |
+| `<compass>` | Room exit data |
+| `<progressBar>` | Stats (mana, health, stance) |
+| `<pushStream>` | Buffer start (inventory, bounty) |
+| `<popStream>` | Buffer end |
+| `<indicator>` | Status icons (poisoned, stunned) |
+| `<dialogData>` | PSM 3.0 effects with expiry |
+| `<prompt>` | Server time sync |
+
+### GameObj System
+
+Static collection management for in-game objects:
+
+```ruby
+GameObj.npcs        # Non-player characters in room
+GameObj.pcs         # Player characters in room
+GameObj.loot        # Items in room
+GameObj.inv         # Inventory items
+GameObj.containers  # Container contents (nested)
+GameObj.right_hand  # Right hand equipment
+GameObj.left_hand   # Left hand equipment
+```
+
+Lookup supports multiple modes:
+```ruby
+GameObj[1234]           # By ID
+GameObj["goblin"]       # By noun
+GameObj["ugly goblin"]  # By name
+GameObj[/pattern/]      # By regex
+```
+
+---
+
+## Section 3: Scripting Engine
+
+### Script Execution Model
+
+```
+Script.start(name, args)
+       ↓
+Create Script object
+       ↓
+Spawn execution thread
+       ↓
+Inject script binding
+       ↓
+Evaluate code
+       ↓
+Run exit handlers
+       ↓
+Cleanup
+```
+
+### Key Files
+
+| File | Purpose |
+|------|---------|
+| `lib/common/script.rb` | Script execution (~885 lines) |
+| `lib/global_defs.rb` | Global APIs (~1,650 lines) |
+| `lib/common/vars.rb` | Character variables |
+| `lib/common/settings.rb` | Script settings (~1,145 lines) |
+
+### Trust Model
+
+Scripts are classified as **trusted** or **untrusted**:
+
+| Type | Trust Level | Criteria |
+|------|-------------|----------|
+| `.lic`, `.rb` | Trusted | Single-label scripts |
+| `.lic`, `.rb` | Untrusted | Multi-label scripts |
+| `.cmd`, `.wiz` | Untrusted | Always untrusted |
+
+Trusted scripts get full access; untrusted scripts have isolated bindings.
+
+### Script Lifecycle
+
+```ruby
+Script.start(name, args)    # Launch script
+Script.run(name, args)      # Start and wait for completion
+script.pause()              # Pause execution
+script.unpause()            # Resume execution
+script.kill()               # Terminate with cleanup
+Script.at_exit(&block)      # Register exit handler
+```
+
+### Game I/O APIs
+
+**Sending Commands:**
+```ruby
+put("attack goblin")              # Send command
+fput("attack goblin", /roundtime/)  # Send and wait for response
+move("north")                     # Navigation with retry
+```
+
+**Receiving Data:**
+```ruby
+get()                    # Blocking read from buffer
+get?()                   # Non-blocking read
+waitfor(/pattern/)       # Block until match
+match("label", pattern)  # Label-based matching
+```
+
+**Script Communication:**
+```ruby
+send_to_script("other_script", "data")
+unique_send_to_script("other_script", "data")
+```
+
+### Variable Systems
+
+| System | Scope | Persistence | Use Case |
+|--------|-------|-------------|----------|
+| `Vars` | Per character | SQLite, auto-save | Character-specific data |
+| `UserVars` | Per character | Via Vars | Convenience wrapper |
+| `Settings` | Per script | SQLite, on-change | Script configuration |
+| `SessionVars` | Session | Memory only | Temporary state |
+
+---
+
+## Section 4: Game-Specific Implementations
+
+### Factory Pattern
+
+Game-specific code is isolated via factory pattern:
+
+```ruby
+module GameInstanceFactory
+  def self.create(game_type)
+    case game_type
+    when /^GS/ then Gemstone::GameInstance.new
+    when /^DR/ then DragonRealms::GameInstance.new
+    else GameInstance::Base.new
+    end
+  end
+end
+```
+
+### Comparison: GS vs DR
+
+| Aspect | Gemstone IV | DragonRealms |
+|--------|-------------|--------------|
+| **Data Persistence** | SQLite with async queue | In-memory class variables |
+| **Skill Tracking** | Ranks/bonuses via Infomon | Full DRSkill objects |
+| **Experience** | Global exp, level-based | Per-skill learning rates |
+| **Spell Tracking** | Spell ranks by circle | Known spells hash |
+| **Room Tracking** | Via XMLParser | DRRoom class |
+
+### Gemstone IV (`lib/gemstone/`)
+
+**23 files** including:
+- `infomon.rb` - SQLite-backed data store
+- `infomon/parser.rb` - 140+ regex patterns
+- `group.rb` - Party management
+- `bounty.rb`, `effects.rb` - Game systems
+- `wounds.rb`, `scars.rb` - Character status
+
+**GS Parser Patterns:**
+- Character info, stats, experience
+- Skills and spell ranks
+- PSMs (Combat Maneuvers, Armor Specs, Feats)
+- Resources (Essence, Voln Favor)
+- Societies (Voln, CoL, Sunfist)
+
+### DragonRealms (`lib/dragonrealms/`)
+
+**Key modules:**
+- `DRStats` - Race, guild, circle, attributes
+- `DRRoom` - NPCs, PCs, objects, exits
+- `DRSkill` - Skills with learning rates (34 levels)
+- `DRSpells` - Known spells and feats
+
+### Character Attributes (`lib/attributes/`)
+
+Unified API for character data:
+
+```ruby
+# Gemstone IV
+Lich::Gemstone::Stats.strength     # => OpenStruct(value, bonus, enhanced)
+Skills.combat_maneuvers            # => rank
+Spells.minor_elemental             # => ranks in circle
+
+# DragonRealms
+DRStats.circle                     # => integer
+DRSkill.find_skill("Evasion")      # => DRSkill object
+DRSpells.known_spells              # => hash
+```
+
+---
+
+## Section 5: GUI & Persistence Layer
+
+### GTK Initialization
+
+Thread-safe GTK operations via `GLib::Timeout`:
+
+```ruby
+Gtk.queue {
+  # GTK operations run on main thread
+  dialog.show_all
+}
+```
+
+### Database Schema
+
+SQLite database (`lich.db3`) with 7 tables:
+
+| Table | Purpose |
+|-------|---------|
+| `script_setting` | Legacy script settings |
+| `script_auto_settings` | Script configuration (primary) |
+| `lich_settings` | Core Lich settings |
+| `uservars` | Character variables |
+| `trusted_scripts` | Trust list (Ruby < 3.0) |
+| `simu_game_entry` | Login data cache |
+| `enable_inventory_boxes` | UI preferences |
+
+### Settings Architecture
+
+Transparent proxy system for nested settings:
+
+```ruby
+Settings['config'] = { 'key' => 'value' }
+proxy = Settings['config']     # Returns SettingsProxy
+proxy['key'] = 'new'           # Auto-persists to database
+```
+
+Features:
+- **SettingsProxy**: Wraps Hash/Array for transparent persistence
+- **PathNavigator**: Handles nested path resolution
+- **CharSettings**: Character-scoped settings
+- **GameSettings**: Game-scoped settings
+
+### Map/Navigation System
+
+Room-based navigation with 2500+ rooms per game:
+
+```ruby
+Map.current                    # Current room object
+Map[1234]                      # Lookup by ID
+Map["Town Square"]             # Lookup by name
+room.wayto                     # Hash of direction → command
+room.timeto                    # Hash of direction → travel time
+```
+
+Map data stored as JSON in `data/{game}/map-{version}.json`.
+
+### Update System
+
+Automatic updates from GitHub:
+
+1. Creates snapshot in `BACKUP_DIR`
+2. Downloads release tar.gz
+3. Extracts and replaces `lib/` directory
+4. Updates core scripts
+5. Stores version in database
+
+Channels:
+- **Stable**: `main` branch
+- **Beta**: Prerelease tags or `pre/beta/*` branches
+
+---
+
+## Section 6: Threading & Concurrency
+
+### Thread Hierarchy
+
+```
+Main Thread (@main_thread)
+├── Client Thread
+│   ├── Reads from $_CLIENT_
+│   ├── Runs UpstreamHook.run()
+│   └── Calls Game._puts()
+│
+├── Server Thread (Game.thread, priority=4)
+│   ├── Reads from game socket
+│   ├── Parses XML
+│   ├── Runs DownstreamHook.run()
+│   └── Writes to $_CLIENT_
+│
+└── Script Threads (per running script)
+    └── Managed by ThreadGroup
+```
+
+### Synchronization Mechanisms
+
+| Mechanism | Purpose |
+|-----------|---------|
+| `SynchronizedSocket` | Mutex-wrapped socket writes |
+| `SharedBuffer` | Per-thread read positions |
+| `Lich.db_mutex` | Database access protection |
+| `@@load_mutex` | Map loading protection |
+
+### Buffer Management
+
+| Buffer | Max Size | Purpose |
+|--------|----------|---------|
+| `$_SERVERBUFFER_` | 400 lines | Recent server output |
+| `$_CLIENTBUFFER_` | 100 lines | Recent client commands |
+| `Game.@buffer` | 500 lines | Stripped downstream data |
+| `Game.@_buffer` | 1000 lines | Raw server strings |
+
+---
+
+## Section 7: Dependencies
+
+### Gemfile
+
+```ruby
+# Production
+ascii_charts (>= 0.9.1)
+concurrent-ruby (>= 1.2)
+ffi (>= 1.17)
+logger (>= 1.6.4)
+os (>= 1.1)
+ostruct (>= 0.6.1)
+rexml (>= 3.3.1)
+sequel (>= 5.66)
+sqlite3 (>= 1.6)
+terminal-table (>= 3.0)
+
+# Development
+rspec
+rubocop
+```
+
+### Platform Support
+
+| Platform | Notes |
+|----------|-------|
+| Windows | Native Ruby, Registry-based frontend detection |
+| Linux/macOS | Wine support, registry emulation |
+
+---
+
+## Architectural Patterns
+
+| Pattern | Usage |
+|---------|-------|
+| **Proxy** | Client ↔ Lich ↔ Server |
+| **Factory** | Game-specific implementations |
+| **Observer** | Hooks for data interception |
+| **Module System** | Game-isolated namespaces |
+| **Binding Context** | Trusted/untrusted script execution |
+| **Proxy Object** | Transparent settings persistence |
+
+---
+
+## Key Entry Points
+
+1. **`lich.rbw`** - Main executable, parses CLI args
+2. **`lib/constants.rb`** - Directory structure
+3. **`lib/init.rb`** - Ruby/frontend detection
+4. **`lib/main.rb`** - Main application thread
+5. **`lib/games.rb`** - Game connection management
+
+---
+
+## Testing
+
+RSpec test suite in `spec/`:
+- `bounty_parser_spec.rb` (~31,000 lines)
+- `infomon_spec.rb` (~37,000 lines)
+- `settings_spec.rb`
+- `games_spec.rb`
+- And more...
+
+Run tests: `bundle exec rspec`
+
+---
+
+## CI/CD
+
+GitHub Actions workflows:
+- `rspec_tests.yaml` - Test suite
+- `rubocop.yaml` - Code style
+- `ruby_syntax.yaml` - Syntax checking
+- `release-on-push-*.yaml` - Automated releases
+- `installer.yaml` - Windows installer building
+
+---
+
+*Review generated: January 2026*
